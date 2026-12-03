@@ -72,7 +72,7 @@ pub fn measure(
     Ok(())
 }
 
-fn fill_block(block: &mut [u8], state: &mut u64) {
+pub(crate) fn fill_block(block: &mut [u8], state: &mut u64) {
     // 生成不同的数据块，降低 SMB 压缩影响。生成时间单独排除。
     for bytes in block.as_chunks_mut::<8>().0 {
         *state ^= *state << 13;

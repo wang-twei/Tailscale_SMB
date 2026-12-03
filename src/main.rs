@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod benchmark;
+mod lan;
 
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
@@ -9,13 +10,14 @@ use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
-        OnceLock,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -331,6 +333,7 @@ enum Event {
     Progress(&'static str),
     History(Result<Vec<Profile>, String>),
     Speed(benchmark::Update),
+    Lan(lan::Update),
     Finished(Result<&'static str, String>),
 }
 
@@ -341,12 +344,17 @@ enum SharedAction {
 
 struct SpeedResult {
     target: Target,
+    rates: TransferRates,
+}
+
+#[derive(Default)]
+struct TransferRates {
     size_mib: u32,
     upload: Option<Duration>,
     download: Option<Duration>,
 }
 
-impl SpeedResult {
+impl TransferRates {
     fn rate(&self, elapsed: Option<Duration>) -> String {
         match elapsed {
             Some(elapsed) if !elapsed.is_zero() => {
@@ -357,6 +365,77 @@ impl SpeedResult {
             }
             _ => "—".into(),
         }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        if self.upload.is_some() || self.download.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("上传  {}", self.rate(self.upload)));
+                ui.separator();
+                ui.strong(format!("下载  {}", self.rate(self.download)));
+            });
+        }
+    }
+}
+
+fn size_picker(ui: &mut egui::Ui, id: &str, size_mib: &mut u32) -> bool {
+    let before = *size_mib;
+    egui::ComboBox::from_id_salt(id)
+        .width(85.0)
+        .selected_text(format!("{size_mib} MiB"))
+        .show_ui(ui, |ui| {
+            for size in SPEED_TEST_SIZES {
+                ui.selectable_value(size_mib, size, format!("{size} MiB"));
+            }
+        });
+    *size_mib != before
+}
+
+#[derive(PartialEq)]
+enum Tab {
+    Share,
+    Lan,
+}
+
+struct LanPanel {
+    receiving: bool,
+    local_ip: String,
+    remote_ip: String,
+    port: u16,
+    size_mib: u32,
+    rates: TransferRates,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl Default for LanPanel {
+    fn default() -> Self {
+        Self {
+            receiving: false,
+            local_ip: String::new(),
+            remote_ip: String::new(),
+            port: lan::DEFAULT_PORT,
+            size_mib: 64,
+            rates: TransferRates::default(),
+            stop: None,
+        }
+    }
+}
+
+impl LanPanel {
+    fn address(&self) -> Result<SocketAddrV4, &'static str> {
+        let input = if self.receiving {
+            &self.local_ip
+        } else {
+            &self.remote_ip
+        };
+        let ip = input
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "请输入接收端的局域网 IPv4 地址。")?;
+        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return Err("请输入接收端网卡的具体 IPv4 地址。");
+        }
+        Ok(SocketAddrV4::new(ip, self.port))
     }
 }
 
@@ -387,6 +466,8 @@ impl Worker {
 }
 
 struct App {
+    tab: Tab,
+    lan: LanPanel,
     tailscale: TailscaleState,
     history: Vec<Profile>,
     ip: String,
@@ -407,6 +488,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let has_chinese_font = load_chinese_font(&cc.egui_ctx);
         let mut app = Self {
+            tab: Tab::Share,
+            lan: LanPanel::default(),
             tailscale: TailscaleState::Checking,
             history: Vec::new(),
             ip: String::new(),
@@ -476,13 +559,16 @@ impl App {
                 }
                 Ok(Event::History(Err(err))) => self.config_error = Some(err),
                 Ok(Event::Speed(update)) => self.update_speed_result(update),
+                Ok(Event::Lan(update)) => self.update_lan_result(update),
                 Ok(Event::Finished(result)) => {
                     self.events = None;
+                    self.lan.stop = None;
                     self.set_status(result);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.events = None;
+                    self.lan.stop = None;
                     if self.tailscale == TailscaleState::Checking {
                         self.tailscale = TailscaleState::Failed;
                     }
@@ -498,15 +584,135 @@ impl App {
             benchmark::Update::Downloading => self.set_status(Ok("正在下载测速文件…")),
             benchmark::Update::Uploaded(elapsed) => {
                 if let Some(result) = &mut self.speed_result {
-                    result.upload = Some(elapsed);
+                    result.rates.upload = Some(elapsed);
                 }
             }
             benchmark::Update::Downloaded(elapsed) => {
                 if let Some(result) = &mut self.speed_result {
-                    result.download = Some(elapsed);
+                    result.rates.download = Some(elapsed);
                 }
             }
         }
+    }
+
+    fn update_lan_result(&mut self, update: lan::Update) {
+        match update {
+            lan::Update::Status(message) => self.set_status(Ok(message)),
+            lan::Update::Measured {
+                direction,
+                size_mib,
+                elapsed,
+            } => {
+                self.lan.rates.size_mib = size_mib;
+                match direction {
+                    lan::Direction::Upload => self.lan.rates.upload = Some(elapsed),
+                    lan::Direction::Download => self.lan.rates.download = Some(elapsed),
+                }
+            }
+        }
+    }
+
+    fn start_lan_test(&mut self, ctx: &egui::Context) {
+        let address = match self.lan.address() {
+            Ok(address) => address,
+            Err(err) => return self.set_status(Err(err.into())),
+        };
+        let receiving = self.lan.receiving;
+        let size_mib = self.lan.size_mib;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.lan.rates = TransferRates::default();
+        self.lan.stop = Some(stop.clone());
+        self.start_job(ctx, "正在准备局域网测速…", move |worker| {
+            let report = |update| worker.send(Event::Lan(update));
+            let result = if receiving {
+                lan::receive(address, &stop, report)
+            } else {
+                lan::connect(address, size_mib, &stop, report)
+            };
+            if result.is_err() && stop.load(Ordering::Relaxed) {
+                return Ok("已停止局域网测速。");
+            }
+            result.map(|()| "局域网测速完成。")
+        });
+    }
+
+    fn lan_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        ui.add_enabled_ui(!busy, |ui| {
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .selectable_value(&mut self.lan.receiving, false, "发起测速")
+                    .changed();
+                changed |= ui
+                    .selectable_value(&mut self.lan.receiving, true, "接收测速")
+                    .changed();
+            });
+            ui.add_space(8.0);
+            let (label, field, help) = if self.lan.receiving {
+                (
+                    "本机局域网 IPv4",
+                    &mut self.lan.local_ip,
+                    "在本机运行 ipconfig 可查看 IPv4 地址。",
+                )
+            } else {
+                (
+                    "接收端局域网 IPv4",
+                    &mut self.lan.remote_ip,
+                    "先在另一台电脑打开此工具并开启接收。",
+                )
+            };
+            ui.label(label);
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(field)
+                        .hint_text("192.168.1.20")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
+            ui.label(help);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("TCP 端口");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.lan.port).range(1024..=65535))
+                    .changed();
+                if !self.lan.receiving {
+                    ui.label("每方向数据量");
+                    changed |= size_picker(ui, "lan_size", &mut self.lan.size_mib);
+                }
+            });
+            if changed {
+                self.lan.rates = TransferRates::default();
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let label = if self.lan.receiving {
+                "开启接收"
+            } else {
+                "开始测速"
+            };
+            if ui
+                .add_enabled(!busy, egui::Button::new(label).selected(true))
+                .clicked()
+            {
+                self.start_lan_test(ctx);
+            }
+            if let Some(stop) = &self.lan.stop {
+                if ui
+                    .add_enabled(!stop.load(Ordering::Relaxed), egui::Button::new("停止"))
+                    .clicked()
+                {
+                    stop.store(true, Ordering::Relaxed);
+                    self.set_status(Ok("正在停止局域网测速…"));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if self.lan.rates.size_mib != 0 {
+            ui.label(format!("本次每方向 {} MiB", self.lan.rates.size_mib));
+        }
+        self.lan.rates.show(ui);
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -552,9 +758,10 @@ impl App {
         if let SharedAction::TestSpeed(size_mib) = action {
             self.speed_result = Some(SpeedResult {
                 target: target.clone(),
-                size_mib,
-                upload: None,
-                download: None,
+                rates: TransferRates {
+                    size_mib,
+                    ..Default::default()
+                },
             });
         }
         let force = self.force;
@@ -597,29 +804,17 @@ impl App {
                 .button("测试上传 / 下载")
                 .on_hover_text("在目标目录创建临时文件，需要读写和删除权限。");
             ui.label("测试文件");
-            egui::ComboBox::from_id_salt("speed_test_size")
-                .width(85.0)
-                .selected_text(format!("{} MiB", self.speed_test_size))
-                .show_ui(ui, |ui| {
-                    for size in SPEED_TEST_SIZES {
-                        ui.selectable_value(&mut self.speed_test_size, size, format!("{size} MiB"));
-                    }
-                });
+            size_picker(ui, "speed_test_size", &mut self.speed_test_size);
             if start.clicked() {
                 self.connect(ctx, SharedAction::TestSpeed(self.speed_test_size));
             }
         });
 
         if let Some(result) = &self.speed_result {
-            if (result.upload.is_some() || result.download.is_some())
-                && result.size_mib == self.speed_test_size
+            if result.rates.size_mib == self.speed_test_size
                 && Target::parse(&self.ip, &self.path).as_ref() == Ok(&result.target)
             {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("上传  {}", result.rate(result.upload)));
-                    ui.separator();
-                    ui.strong(format!("下载  {}", result.rate(result.download)));
-                });
+                result.rates.show(ui);
             }
         }
     }
@@ -683,29 +878,47 @@ impl eframe::App for App {
             )
         };
 
-        egui::TopBottomPanel::top("tailscale").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                let dot = match self.tailscale {
-                    TailscaleState::Checking => visuals.weak_text_color(),
-                    TailscaleState::Running => green,
-                    _ => red,
-                };
-                ui.painter().circle_filled(rect.center(), 4.0, dot);
-                ui.strong(self.tailscale.label());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("刷新状态"))
-                        .clicked()
-                    {
-                        self.refresh(ctx);
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    let shared = ui
+                        .selectable_value(&mut self.tab, Tab::Share, "SMB 共享")
+                        .changed();
+                    let lan = ui
+                        .selectable_value(&mut self.tab, Tab::Lan, "局域网测速")
+                        .changed();
+                    if shared || lan {
+                        self.set_status(Ok("就绪"));
                     }
                 });
             });
-            ui.add_space(4.0);
         });
+
+        if self.tab == Tab::Share {
+            egui::TopBottomPanel::top("tailscale").show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    let dot = match self.tailscale {
+                        TailscaleState::Checking => visuals.weak_text_color(),
+                        TailscaleState::Running => green,
+                        _ => red,
+                    };
+                    ui.painter().circle_filled(rect.center(), 4.0, dot);
+                    ui.strong(self.tailscale.label());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("刷新状态"))
+                            .clicked()
+                        {
+                            self.refresh(ctx);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+        }
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -728,6 +941,10 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.tab == Tab::Lan {
+                    self.lan_controls(ui, ctx, busy);
+                    return;
+                }
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.add_space(4.0);
                     ui.strong("历史记录");
@@ -781,12 +998,12 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 470.0])
+            .with_inner_size([480.0, 495.0])
             .with_min_inner_size([390.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Tailscale SMB",
+        concat!("Tailscale SMB v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
