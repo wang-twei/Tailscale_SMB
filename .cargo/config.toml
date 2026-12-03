@@ -1,0 +1,3 @@
+# 静态链接 MSVC C 运行库，便于将 EXE 直接复制到其他 Windows 机器。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
